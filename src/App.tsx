@@ -1,544 +1,733 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 
-const CyberSnake: React.FC = () => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const requestRef = useRef<number | null>(null);
-  const lastTimeRef = useRef(0);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+type Vec = { x: number; y: number };
+type Phase = 'ready' | 'playing' | 'paused' | 'over';
+type SpriteKey = 'bg' | 'food' | 'head' | 'body';
 
-  // Game constants
-  const GRID_SIZE = 60;
-  const MAP_SIZE = 3000; // Large map
-  const INITIAL_SPEED = 200; // ms per move (chill)
-  const SPEED_INCREASE = 0.99; // gentle difficulty ramp
+type GameSnapshot = {
+  snake: Vec[];
+  direction: Vec;
+  nextDirection: Vec;
+  food: Vec;
+  score: number;
+  phase: Phase;
+  speed: number;
+  camera: Vec;
+};
 
-  // Game state
-  const [gameState, setGameState] = useState({
-    snake: [{ x: MAP_SIZE / 2, y: MAP_SIZE / 2 }],
+type UiState = {
+  score: number;
+  phase: Phase;
+};
+
+const GRID_SIZE = 60;
+const MAP_SIZE = 3000;
+const INITIAL_SPEED = 200;
+const SPEED_INCREASE = 0.99;
+const SWIPE_THRESHOLD = 28;
+
+/** Files in public/ — referenced as site-root paths. Never use CDN URLs. */
+const ASSETS = {
+  bg: '/bg-grid.jpg',
+  food: '/food.png',
+  head: '/snake-head.png',
+  body: '/snake-body.png',
+  bgm: '/Cyber_Serpent_EX_Main_BGM_2025-12-03T100315.mp3',
+} as const;
+
+const HEAD_SIZE = GRID_SIZE * 1.35;
+const BODY_SIZE = GRID_SIZE * 1.08;
+const FOOD_SIZE = GRID_SIZE * 1.3;
+
+function angleFromDir(dir: Vec): number {
+  if (dir.x === 1) return 0;
+  if (dir.x === -1) return Math.PI;
+  if (dir.y === 1) return Math.PI / 2;
+  return -Math.PI / 2;
+}
+
+function generateFood(snake: Vec[]): Vec {
+  const cols = MAP_SIZE / GRID_SIZE;
+  let food: Vec = { x: 0, y: 0 };
+  for (let attempt = 0; attempt < 200; attempt++) {
+    food = {
+      x: Math.floor(Math.random() * cols) * GRID_SIZE,
+      y: Math.floor(Math.random() * cols) * GRID_SIZE,
+    };
+    if (!snake.some((segment) => segment.x === food.x && segment.y === food.y)) {
+      return food;
+    }
+  }
+  return food;
+}
+
+function createInitialSnake(): Vec[] {
+  const origin = MAP_SIZE / 2;
+  return [
+    { x: origin, y: origin },
+    { x: origin - GRID_SIZE, y: origin },
+    { x: origin - GRID_SIZE * 2, y: origin },
+  ];
+}
+
+function clampCamera(head: Vec, viewW: number, viewH: number): Vec {
+  if (viewW <= 0 || viewH <= 0) return { x: 0, y: 0 };
+
+  let x = head.x - viewW / 2;
+  let y = head.y - viewH / 2;
+
+  if (viewW >= MAP_SIZE) {
+    x = (MAP_SIZE - viewW) / 2;
+  } else {
+    x = Math.max(0, Math.min(x, MAP_SIZE - viewW));
+  }
+
+  if (viewH >= MAP_SIZE) {
+    y = (MAP_SIZE - viewH) / 2;
+  } else {
+    y = Math.max(0, Math.min(y, MAP_SIZE - viewH));
+  }
+
+  return { x, y };
+}
+
+function createInitialGame(viewW = 0, viewH = 0): GameSnapshot {
+  const snake = createInitialSnake();
+  return {
+    snake,
     direction: { x: 1, y: 0 },
     nextDirection: { x: 1, y: 0 },
-    food: { x: 0, y: 0 },
+    food: generateFood(snake),
     score: 0,
-    isPlaying: false,
-    gameOver: false,
+    phase: 'ready',
     speed: INITIAL_SPEED,
-    camera: { x: 0, y: 0 },
+    camera: clampCamera(snake[0], viewW, viewH),
+  };
+}
+
+function loadOptionalImage(src: string): Promise<HTMLImageElement | undefined> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(undefined);
+    img.src = src;
   });
+}
 
-  const [touchStart, setTouchStart] = useState<{ x: number; y: number } | null>(
-    null
-  );
-  const [images, setImages] = useState<{
-    bg?: HTMLImageElement;
-    food?: HTMLImageElement;
-    head?: HTMLImageElement;
-    body?: HTMLImageElement;
-  }>({});
+function turnFromSwipe(direction: Vec, dx: number, dy: number): Vec | null {
+  if (Math.abs(dx) < SWIPE_THRESHOLD && Math.abs(dy) < SWIPE_THRESHOLD) {
+    return null;
+  }
 
-  // Load images
-  useEffect(() => {
-    const loadImage = (src: string) => {
-      return new Promise<HTMLImageElement>((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = src;
-      });
+  if (Math.abs(dx) > Math.abs(dy)) {
+    if (dx > 0 && direction.x === 0) return { x: 1, y: 0 };
+    if (dx < 0 && direction.x === 0) return { x: -1, y: 0 };
+  } else {
+    if (dy > 0 && direction.y === 0) return { x: 0, y: 1 };
+    if (dy < 0 && direction.y === 0) return { x: 0, y: -1 };
+  }
+
+  return null;
+}
+
+function drawFallbackOrb(
+  ctx: CanvasRenderingContext2D,
+  radius: number,
+  fill: string,
+  glow: string
+) {
+  ctx.save();
+  ctx.shadowColor = glow;
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSprite(
+  ctx: CanvasRenderingContext2D,
+  image: HTMLImageElement | undefined,
+  x: number,
+  y: number,
+  size: number,
+  angle: number,
+  fallback: () => void
+) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  if (image) {
+    ctx.drawImage(image, -size / 2, -size / 2, size, size);
+  } else {
+    fallback();
+  }
+  ctx.restore();
+}
+
+export default function CyberSnake() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const gameRef = useRef<GameSnapshot>(createInitialGame());
+  const imagesRef = useRef<Partial<Record<SpriteKey, HTMLImageElement>>>({});
+  const viewRef = useRef({ w: 0, h: 0, dpr: 1 });
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const uiSyncRef = useRef<UiState>({ score: 0, phase: 'ready' });
+
+  const [ui, setUi] = useState<UiState>({ score: 0, phase: 'ready' });
+
+  const syncUi = useCallback(() => {
+    const next = {
+      score: gameRef.current.score,
+      phase: gameRef.current.phase,
     };
-
-    Promise.all([
-      loadImage('/bg-grid.jpg'),
-      loadImage('/food.png'),
-      loadImage('/snake-head.png'),
-      loadImage('/snake-body.png'),
-    ])
-      .then(([bg, food, head, body]) => {
-        setImages({ bg, food, head, body });
-      })
-      .catch((err) => console.error('Failed to load images:', err));
+    if (
+      next.score === uiSyncRef.current.score &&
+      next.phase === uiSyncRef.current.phase
+    ) {
+      return;
+    }
+    uiSyncRef.current = next;
+    setUi(next);
   }, []);
 
-  // Setup background music (will just fail quietly if file not present yet)
+  const resizeCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    if (!canvas || !wrap) return;
+
+    const rect = wrap.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+
+    viewRef.current = { w, h, dpr };
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+
+    const head = gameRef.current.snake[0];
+    gameRef.current.camera = clampCamera(head, w, h);
+  }, []);
+
   useEffect(() => {
-    const audio = new Audio('/Cyber_Serpent_EX_Main_BGM_2025-12-03T100315.mp3');
+    let cancelled = false;
+
+    const load = async () => {
+      const [bg, food, head, body] = await Promise.all([
+        loadOptionalImage(ASSETS.bg),
+        loadOptionalImage(ASSETS.food),
+        loadOptionalImage(ASSETS.head),
+        loadOptionalImage(ASSETS.body),
+      ]);
+
+      if (cancelled) return;
+
+      const next: Partial<Record<SpriteKey, HTMLImageElement>> = {};
+      if (bg) next.bg = bg;
+      if (food) next.food = food;
+      if (head) next.head = head;
+      if (body) next.body = body;
+      imagesRef.current = next;
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const audio = new Audio(ASSETS.bgm);
     audio.loop = true;
     audio.volume = 0.4;
+    audio.preload = 'auto';
+    const handleError = () => {
+      // Missing BGM is expected until the file is added to public/.
+    };
+    audio.addEventListener('error', handleError);
     audioRef.current = audio;
 
     return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
+      audio.pause();
+      audio.removeEventListener('error', handleError);
+      audioRef.current = null;
     };
   }, []);
 
-  // Generate random food position
-  const generateFood = useCallback(
-    (snake: { x: number; y: number }[]) => {
-      let newFood;
-      let attempts = 0;
-      do {
-        newFood = {
-          x: Math.floor(Math.random() * (MAP_SIZE / GRID_SIZE)) * GRID_SIZE,
-          y: Math.floor(Math.random() * (MAP_SIZE / GRID_SIZE)) * GRID_SIZE,
-        };
-        attempts++;
-      } while (
-        attempts < 100 &&
-        snake.some(
-          (segment) => segment.x === newFood.x && segment.y === newFood.y
-        )
-      );
-      return newFood;
-    },
-    [MAP_SIZE, GRID_SIZE]
-  );
+  const playBgm = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    void audio.play().catch(() => {
+      // Autoplay / missing file — fail quietly.
+    });
+  }, []);
 
-  // Initialize food once
-  useEffect(() => {
-    if (gameState.food.x === 0 && gameState.food.y === 0) {
-      setGameState((prev) => ({
-        ...prev,
-        food: generateFood(prev.snake),
-      }));
+  const pauseBgm = useCallback(() => {
+    audioRef.current?.pause();
+  }, []);
+
+  const startGame = useCallback(() => {
+    const g = gameRef.current;
+    if (g.phase === 'over') {
+      gameRef.current = createInitialGame(viewRef.current.w, viewRef.current.h);
     }
-  }, [generateFood, gameState.food.x, gameState.food.y]);
+    gameRef.current.phase = 'playing';
+    playBgm();
+    syncUi();
+  }, [playBgm, syncUi]);
 
-  // Keyboard input
-  useEffect(() => {
-    const handleKeyPress = (e: KeyboardEvent) => {
-      if (!gameState.isPlaying) return;
+  const pauseGame = useCallback(() => {
+    if (gameRef.current.phase !== 'playing') return;
+    gameRef.current.phase = 'paused';
+    pauseBgm();
+    syncUi();
+  }, [pauseBgm, syncUi]);
 
-      const key = e.key.toLowerCase();
-      const { direction } = gameState;
+  const resumeGame = useCallback(() => {
+    if (gameRef.current.phase !== 'paused') return;
+    gameRef.current.phase = 'playing';
+    playBgm();
+    syncUi();
+  }, [playBgm, syncUi]);
 
-      if ((key === 'arrowup' || key === 'w') && direction.y === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 0, y: -1 } }));
-      } else if ((key === 'arrowdown' || key === 's') && direction.y === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 0, y: 1 } }));
-      } else if ((key === 'arrowleft' || key === 'a') && direction.x === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: -1, y: 0 } }));
-      } else if ((key === 'arrowright' || key === 'd') && direction.x === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 1, y: 0 } }));
-      }
+  const resetGame = useCallback(() => {
+    gameRef.current = createInitialGame(viewRef.current.w, viewRef.current.h);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    syncUi();
+  }, [syncUi]);
+
+  const queueDirection = useCallback((next: Vec) => {
+    const g = gameRef.current;
+    if (g.phase !== 'playing') return;
+    // Reject 180° turns against the committed heading so the snake cannot
+    // fold into itself in a single tick.
+    if (next.x === -g.direction.x && next.y === -g.direction.y) return;
+    if (next.x === 0 && next.y === 0) return;
+    g.nextDirection = next;
+  }, []);
+
+  const tick = useCallback(() => {
+    const g = gameRef.current;
+    if (g.phase !== 'playing') return;
+
+    const direction = g.nextDirection;
+    const head = g.snake[0];
+    const newHead = {
+      x: head.x + direction.x * GRID_SIZE,
+      y: head.y + direction.y * GRID_SIZE,
     };
 
-    window.addEventListener('keydown', handleKeyPress);
-    return () => window.removeEventListener('keydown', handleKeyPress);
-  }, [gameState.isPlaying, gameState.direction]);
+    if (
+      newHead.x < 0 ||
+      newHead.x >= MAP_SIZE ||
+      newHead.y < 0 ||
+      newHead.y >= MAP_SIZE
+    ) {
+      g.phase = 'over';
+      pauseBgm();
+      syncUi();
+      return;
+    }
 
-  // Touch input
-  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    const touch = e.touches[0];
-    setTouchStart({ x: touch.clientX, y: touch.clientY });
-  };
+    const growing = newHead.x === g.food.x && newHead.y === g.food.y;
+    const body = growing ? g.snake : g.snake.slice(0, -1);
+    if (body.some((segment) => segment.x === newHead.x && segment.y === newHead.y)) {
+      g.phase = 'over';
+      pauseBgm();
+      syncUi();
+      return;
+    }
 
-  const handleTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (!touchStart || !gameState.isPlaying) return;
+    const newSnake = [newHead, ...g.snake];
+    if (!growing) {
+      newSnake.pop();
+    }
 
-    const touch = e.changedTouches[0];
-    const deltaX = touch.clientX - touchStart.x;
-    const deltaY = touch.clientY - touchStart.y;
-    const { direction } = gameState;
+    g.snake = newSnake;
+    g.direction = direction;
+    if (growing) {
+      g.food = generateFood(newSnake);
+      g.score += 10;
+      g.speed = Math.max(70, g.speed * SPEED_INCREASE);
+    }
+    g.camera = clampCamera(newHead, viewRef.current.w, viewRef.current.h);
+    syncUi();
+  }, [pauseBgm, syncUi]);
 
-    if (Math.abs(deltaX) > Math.abs(deltaY)) {
-      // Horizontal swipe
-      if (deltaX > 30 && direction.x === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 1, y: 0 } }));
-      } else if (deltaX < -30 && direction.x === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: -1, y: 0 } }));
+  const draw = useCallback(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+
+    const { w, h, dpr } = viewRef.current;
+    if (w <= 0 || h <= 0) return;
+
+    const g = gameRef.current;
+    const images = imagesRef.current;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0a0e27';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.save();
+    ctx.translate(-g.camera.x, -g.camera.y);
+
+    if (images.bg) {
+      const pattern = ctx.createPattern(images.bg, 'repeat');
+      if (pattern) {
+        ctx.fillStyle = pattern;
+        ctx.fillRect(0, 0, MAP_SIZE, MAP_SIZE);
       }
     } else {
-      // Vertical swipe
-      if (deltaY > 30 && direction.y === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 0, y: 1 } }));
-      } else if (deltaY < -30 && direction.y === 0) {
-        setGameState((prev) => ({ ...prev, nextDirection: { x: 0, y: -1 } }));
-      }
+      const grad = ctx.createLinearGradient(0, 0, 0, MAP_SIZE);
+      grad.addColorStop(0, '#020617');
+      grad.addColorStop(0.4, '#0f172a');
+      grad.addColorStop(0.7, '#1d1340');
+      grad.addColorStop(1, '#020617');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, MAP_SIZE, MAP_SIZE);
     }
 
-    setTouchStart(null);
-  };
+    ctx.strokeStyle = 'rgba(0, 255, 255, 0.1)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= MAP_SIZE; i += GRID_SIZE) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i, MAP_SIZE);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(MAP_SIZE, i);
+      ctx.stroke();
+    }
 
-  // Game logic
-  const updateGame = useCallback(() => {
-    setGameState((prev) => {
-      if (!prev.isPlaying || prev.gameOver) return prev;
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(2, 2, MAP_SIZE - 4, MAP_SIZE - 4);
 
-      const direction = prev.nextDirection;
-      const head = prev.snake[0];
-      const newHead = {
-        x: head.x + direction.x * GRID_SIZE,
-        y: head.y + direction.y * GRID_SIZE,
-      };
+    drawSprite(
+      ctx,
+      images.food,
+      g.food.x,
+      g.food.y,
+      FOOD_SIZE,
+      0,
+      () => drawFallbackOrb(ctx, FOOD_SIZE / 2.4, '#f59e0b', '#fb923c')
+    );
 
-      // Wall collision
-      if (
-        newHead.x < 0 ||
-        newHead.x >= MAP_SIZE ||
-        newHead.y < 0 ||
-        newHead.y >= MAP_SIZE
-      ) {
-        return { ...prev, gameOver: true, isPlaying: false };
-      }
-
-      // Self collision
-      if (
-        prev.snake.some(
-          (segment, index) =>
-            index !== 0 && segment.x === newHead.x && segment.y === newHead.y
-        )
-      ) {
-        return { ...prev, gameOver: true, isPlaying: false };
-      }
-
-      const newSnake = [newHead, ...prev.snake];
-      let newFood = prev.food;
-      let newScore = prev.score;
-      let newSpeed = prev.speed;
-
-      // Food collision
-      if (newHead.x === prev.food.x && newHead.y === prev.food.y) {
-        newFood = generateFood(newSnake);
-        newScore += 10;
-        newSpeed = prev.speed * SPEED_INCREASE;
+    for (let index = g.snake.length - 1; index >= 0; index--) {
+      const segment = g.snake[index];
+      if (index === 0) {
+        drawSprite(
+          ctx,
+          images.head,
+          segment.x,
+          segment.y,
+          HEAD_SIZE,
+          angleFromDir(g.direction),
+          () => drawFallbackOrb(ctx, HEAD_SIZE / 2.6, '#22d3ee', '#67e8f9')
+        );
       } else {
-        newSnake.pop();
-      }
-
-      // Camera follow with clamping
-      const canvas = canvasRef.current;
-      if (canvas) {
-        let camX = newHead.x - canvas.width / 2;
-        let camY = newHead.y - canvas.height / 2;
-
-        camX = Math.max(0, Math.min(camX, MAP_SIZE - canvas.width));
-        camY = Math.max(0, Math.min(camY, MAP_SIZE - canvas.height));
-
-        const newCamera = { x: camX, y: camY };
-
-        return {
-          ...prev,
-          snake: newSnake,
-          direction,
-          food: newFood,
-          score: newScore,
-          speed: newSpeed,
-          camera: newCamera,
+        const towardHead = g.snake[index - 1];
+        const dir = {
+          x: Math.sign(towardHead.x - segment.x),
+          y: Math.sign(towardHead.y - segment.y),
         };
+        drawSprite(
+          ctx,
+          images.body,
+          segment.x,
+          segment.y,
+          BODY_SIZE,
+          angleFromDir(dir.x === 0 && dir.y === 0 ? g.direction : dir),
+          () => drawFallbackOrb(ctx, BODY_SIZE / 2.4, '#0891b2', '#22d3ee')
+        );
       }
-
-      return prev;
-    });
-  }, [GRID_SIZE, MAP_SIZE, SPEED_INCREASE, generateFood]);
-
-  // Animation & rendering
-  const animate = useCallback(
-    (time: number) => {
-      if (lastTimeRef.current === 0) {
-        lastTimeRef.current = time;
-      }
-
-      const deltaTime = time - lastTimeRef.current;
-
-      if (deltaTime >= gameState.speed) {
-        updateGame();
-        lastTimeRef.current = time;
-      }
-
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
-
-      if (ctx && canvas) {
-        // Clear
-        ctx.fillStyle = '#0a0e27';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        ctx.save();
-        ctx.translate(-gameState.camera.x, -gameState.camera.y);
-
-        // Background
-        if (images.bg) {
-          // If we ever have an image again, use it
-          const pattern = ctx.createPattern(images.bg, 'repeat');
-          if (pattern) {
-            ctx.fillStyle = pattern;
-            ctx.fillRect(0, 0, MAP_SIZE, MAP_SIZE);
-          }
-        } else {
-          // Fallback: neon gradient background, no file needed
-          const grad = ctx.createLinearGradient(0, 0, 0, MAP_SIZE);
-          grad.addColorStop(0, '#020617'); // near-black blue
-          grad.addColorStop(0.4, '#0f172a'); // slate-ish
-          grad.addColorStop(0.7, '#1d1340'); // purple
-          grad.addColorStop(1, '#020617');
-          ctx.fillStyle = grad;
-          ctx.fillRect(0, 0, MAP_SIZE, MAP_SIZE);
-        }
-
-        // Grid
-        ctx.strokeStyle = 'rgba(0, 255, 255, 0.1)';
-        ctx.lineWidth = 1;
-        for (let i = 0; i <= MAP_SIZE; i += GRID_SIZE) {
-          ctx.beginPath();
-          ctx.moveTo(i, 0);
-          ctx.lineTo(i, MAP_SIZE);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.moveTo(0, i);
-          ctx.lineTo(MAP_SIZE, i);
-          ctx.stroke();
-        }
-
-        // Food
-        if (images.food) {
-          ctx.drawImage(
-            images.food,
-            gameState.food.x - GRID_SIZE / 2,
-            gameState.food.y - GRID_SIZE / 2,
-            GRID_SIZE * 2,
-            GRID_SIZE * 2
-          );
-        }
-
-        // Snake (head + rotated body)
-        gameState.snake.forEach((segment, index) => {
-          if (index === 0 && images.head) {
-            // Head
-            ctx.save();
-            ctx.translate(segment.x, segment.y);
-
-            let angle = 0;
-            if (gameState.direction.x === 1) angle = 0;
-            else if (gameState.direction.x === -1) angle = Math.PI;
-            else if (gameState.direction.y === 1) angle = Math.PI / 2;
-            else if (gameState.direction.y === -1) angle = -Math.PI / 2;
-
-            ctx.rotate(angle);
-            ctx.drawImage(
-              images.head,
-              -GRID_SIZE,
-              -GRID_SIZE / 2,
-              GRID_SIZE * 2,
-              GRID_SIZE
-            );
-            ctx.restore();
-          } else if (images.body) {
-            // Body: rotate to follow the previous segment
-            const prevSeg = gameState.snake[index - 1] ?? segment;
-            const dx = prevSeg.x - segment.x;
-            const dy = prevSeg.y - segment.y;
-
-            let angle = 0;
-            if (dx > 0) angle = 0; // right
-            else if (dx < 0) angle = Math.PI; // left
-            else if (dy > 0) angle = Math.PI / 2; // down
-            else if (dy < 0) angle = -Math.PI / 2; // up
-
-            ctx.save();
-            ctx.translate(segment.x, segment.y);
-            ctx.rotate(angle);
-            ctx.drawImage(
-              images.body,
-              -GRID_SIZE / 2,
-              -GRID_SIZE / 2,
-              GRID_SIZE,
-              GRID_SIZE
-            );
-            ctx.restore();
-          }
-        });
-
-        ctx.restore();
-      }
-
-      if (gameState.isPlaying && !gameState.gameOver) {
-        requestRef.current = requestAnimationFrame(animate);
-      }
-    },
-    [
-      MAP_SIZE,
-      GRID_SIZE,
-      gameState.speed,
-      gameState.camera,
-      gameState.snake,
-      gameState.direction,
-      gameState.food,
-      gameState.isPlaying,
-      gameState.gameOver,
-      images,
-      updateGame,
-    ]
-  );
-
-  // Start / stop animation loop
-  useEffect(() => {
-    if (gameState.isPlaying && !gameState.gameOver) {
-      requestRef.current = requestAnimationFrame(animate);
-      return () => {
-        if (requestRef.current) {
-          cancelAnimationFrame(requestRef.current);
-        }
-      };
     }
-  }, [gameState.isPlaying, gameState.gameOver, animate]);
 
-  // Canvas size
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight - 120;
-    }
+    ctx.restore();
   }, []);
 
-  const startGame = () => {
-    setGameState((prev) => ({
-      ...prev,
-      isPlaying: true,
-      gameOver: false,
-    }));
+  useEffect(() => {
+    resizeCanvas();
+    const wrap = wrapRef.current;
+    const observer =
+      wrap && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => resizeCanvas())
+        : null;
+    if (wrap && observer) observer.observe(wrap);
+    window.addEventListener('resize', resizeCanvas);
+    window.addEventListener('orientationchange', resizeCanvas);
 
-    if (audioRef.current) {
-      audioRef.current.play().catch(() => {
-        // ignore autoplay errors
-      });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', resizeCanvas);
+      window.removeEventListener('orientationchange', resizeCanvas);
+    };
+  }, [resizeCanvas]);
+
+  useEffect(() => {
+    let raf = 0;
+    let last = 0;
+
+    const loop = (time: number) => {
+      raf = requestAnimationFrame(loop);
+      const g = gameRef.current;
+      if (g.phase === 'playing') {
+        if (last === 0) last = time;
+        if (time - last >= g.speed) {
+          last = time;
+          tick();
+        }
+      } else {
+        last = 0;
+      }
+      draw();
+    };
+
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [draw, tick]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      const phase = gameRef.current.phase;
+
+      if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(key)) {
+        event.preventDefault();
+      }
+
+      if (key === 'enter') {
+        if (phase === 'ready' || phase === 'over' || phase === 'paused') {
+          if (phase === 'paused') resumeGame();
+          else startGame();
+        }
+        return;
+      }
+
+      if (key === 'p' || key === ' ') {
+        if (phase === 'playing') pauseGame();
+        else if (phase === 'paused') resumeGame();
+        else if (phase === 'ready' || phase === 'over') startGame();
+        return;
+      }
+
+      if (phase !== 'playing') return;
+
+      const { direction } = gameRef.current;
+      if ((key === 'arrowup' || key === 'w') && direction.y === 0) {
+        queueDirection({ x: 0, y: -1 });
+      } else if ((key === 'arrowdown' || key === 's') && direction.y === 0) {
+        queueDirection({ x: 0, y: 1 });
+      } else if ((key === 'arrowleft' || key === 'a') && direction.x === 0) {
+        queueDirection({ x: -1, y: 0 });
+      } else if ((key === 'arrowright' || key === 'd') && direction.x === 0) {
+        queueDirection({ x: 1, y: 0 });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pauseGame, queueDirection, resumeGame, startGame]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (gameRef.current.phase !== 'playing') return;
+      event.preventDefault();
+      const start = pointerStartRef.current;
+      const touch = event.touches[0];
+      if (!start || !touch) return;
+      const dx = touch.clientX - start.x;
+      const dy = touch.clientY - start.y;
+      const next = turnFromSwipe(gameRef.current.direction, dx, dy);
+      if (next) {
+        queueDirection(next);
+        pointerStartRef.current = { x: touch.clientX, y: touch.clientY };
+      }
+    };
+
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => canvas.removeEventListener('touchmove', onTouchMove);
+  }, [queueDirection]);
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    pointerStartRef.current = { x: event.clientX, y: event.clientY };
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!event.buttons && event.pointerType === 'mouse') return;
+    const start = pointerStartRef.current;
+    if (!start || gameRef.current.phase !== 'playing') return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    const next = turnFromSwipe(gameRef.current.direction, dx, dy);
+    if (next) {
+      queueDirection(next);
+      pointerStartRef.current = { x: event.clientX, y: event.clientY };
     }
   };
 
-  const pauseGame = () => {
-    setGameState((prev) => ({
-      ...prev,
-      isPlaying: false,
-    }));
-
-    if (audioRef.current) {
-      audioRef.current.pause();
-    }
+  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    if (!start || gameRef.current.phase !== 'playing') return;
+    const next = turnFromSwipe(
+      gameRef.current.direction,
+      event.clientX - start.x,
+      event.clientY - start.y
+    );
+    if (next) queueDirection(next);
   };
 
-  const resetGame = () => {
-    const initialSnake = [{ x: MAP_SIZE / 2, y: MAP_SIZE / 2 }];
-
-    setGameState({
-      snake: initialSnake,
-      direction: { x: 1, y: 0 },
-      nextDirection: { x: 1, y: 0 },
-      food: generateFood(initialSnake),
-      score: 0,
-      isPlaying: false,
-      gameOver: false,
-      speed: INITIAL_SPEED,
-      camera: {
-        x: MAP_SIZE / 2 - window.innerWidth / 2,
-        y: MAP_SIZE / 2 - (window.innerHeight - 120) / 2,
-      },
-    });
-    lastTimeRef.current = 0;
-
-    if (audioRef.current) {
-      audioRef.current.currentTime = 0;
-      audioRef.current.pause();
-    }
-  };
+  const { phase, score } = ui;
 
   return (
-    <div className="w-full h-screen bg-gray-900 flex flex-col">
-      {/* Header */}
-      <div className="bg-gradient-to-r from-cyan-900 to-purple-900 p-4 shadow-lg">
-        <div className="max-w-4xl mx-auto flex items-center justify-between">
-          <h1 className="text-3xl font-bold text-cyan-400 tracking-wider">
+    <div
+      ref={wrapRef}
+      className="relative h-dvh w-full overflow-hidden bg-slate-950 text-white"
+      style={{
+        paddingTop: 'env(safe-area-inset-top)',
+        paddingBottom: 'env(safe-area-inset-bottom)',
+      }}
+    >
+      <canvas
+        ref={canvasRef}
+        className="absolute inset-0 h-full w-full touch-none"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={() => {
+          pointerStartRef.current = null;
+        }}
+      />
+
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-cyan-950/90 via-cyan-950/55 to-transparent px-4 pb-6 pt-[max(0.6rem,env(safe-area-inset-top))]">
+        <div className="mx-auto flex max-w-4xl items-end justify-between gap-3">
+          <h1 className="text-lg font-bold tracking-[0.2em] text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)] sm:text-3xl">
             CYBER SNAKE
           </h1>
-          <div className="text-2xl font-bold text-white">
-            Score: <span className="text-cyan-400">{gameState.score}</span>
+          <div className="text-xl font-bold text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)] sm:text-3xl">
+            Score:{' '}
+            <span className="text-cyan-300 tabular-nums">{score}</span>
           </div>
         </div>
-      </div>
+      </header>
 
-      {/* Game Canvas */}
-      <div className="flex-1 relative">
-        <canvas
-          ref={canvasRef}
-          onTouchStart={handleTouchStart}
-          onTouchEnd={handleTouchEnd}
-          className="w-full h-full"
-        />
-
-        {/* Game Over */}
-        {gameState.gameOver && (
-          <div className="absolute inset-0 bg-black bg-opacity-75 flex items-center justify-center">
-            <div className="bg-gradient-to-br from-cyan-900 to-purple-900 p-8 rounded-lg text-center border-2 border-cyan-400">
-              <h2 className="text-4xl font-bold text-cyan-400 mb-4">
-                GAME OVER
-              </h2>
-              <p className="text-2xl text-white mb-6">
-                Final Score: {gameState.score}
-              </p>
-              <button
-                onClick={resetGame}
-                className="bg-cyan-500 hover:bg-cyan-600 text-white px-8 py-3 rounded-lg font-bold text-lg transition-colors"
-              >
-                Play Again
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Start Screen */}
-        {!gameState.isPlaying && !gameState.gameOver && (
-          <div className="absolute inset-0 bg-black bg-opacity-75 flex items-center justify-center">
-            <div className="bg-gradient-to-br from-cyan-900 to-purple-900 p-8 rounded-lg text-center border-2 border-cyan-400">
-              <h2 className="text-4xl font-bold text-cyan-400 mb-4">
-                CYBER SNAKE
-              </h2>
-              <p className="text-white mb-6">
-                Use arrow keys or swipe to control
-              </p>
-              <button
-                onClick={startGame}
-                className="bg-cyan-500 hover:bg-cyan-600 text-white px-8 py-3 rounded-lg font-bold text-lg transition-colors"
-              >
-                Start Game
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Controls */}
-      <div className="bg-gradient-to-r from-cyan-900 to-purple-900 p-4">
-        <div className="max-w-4xl mx-auto flex items-center justify-center gap-4">
-          {!gameState.isPlaying && !gameState.gameOver && (
+      <footer className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-purple-950/90 via-purple-950/50 to-transparent px-4 pt-6 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-3">
+          {phase !== 'playing' && phase !== 'paused' && (
             <button
+              type="button"
               onClick={startGame}
-              className="bg-green-600 hover:bg-green-700 text-white px-6 py-3 rounded-lg font-bold flex items-center gap-2 transition-colors"
+              className="pointer-events-auto min-h-12 rounded-lg bg-green-600 px-6 py-3 text-base font-bold text-white transition-colors hover:bg-green-700"
             >
-              <span className="text-xl">▶</span>
-              <span>Start</span>
+              ▶ Start
             </button>
           )}
-          {gameState.isPlaying && (
+          {phase === 'playing' && (
             <button
+              type="button"
               onClick={pauseGame}
-              className="bg-yellow-600 hover:bg-yellow-700 text-white px-6 py-3 rounded-lg font-bold flex items-center gap-2 transition-colors"
+              className="pointer-events-auto min-h-12 rounded-lg bg-yellow-600 px-6 py-3 text-base font-bold text-white transition-colors hover:bg-yellow-700"
             >
-              <span className="text-xl">⏸</span>
-              <span>Pause</span>
+              ⏸ Pause
+            </button>
+          )}
+          {phase === 'paused' && (
+            <button
+              type="button"
+              onClick={resumeGame}
+              className="pointer-events-auto min-h-12 rounded-lg bg-green-600 px-6 py-3 text-base font-bold text-white transition-colors hover:bg-green-700"
+            >
+              ▶ Resume
             </button>
           )}
           <button
+            type="button"
             onClick={resetGame}
-            className="bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-bold flex items-center gap-2 transition-colors"
+            className="pointer-events-auto min-h-12 rounded-lg bg-red-600 px-6 py-3 text-base font-bold text-white transition-colors hover:bg-red-700"
           >
-            <span className="text-xl">⟲</span>
-            <span>Reset</span>
+            ⟲ Reset
           </button>
         </div>
-      </div>
+      </footer>
+
+      {phase === 'over' && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/75 px-4">
+          <div className="w-full max-w-md rounded-lg border-2 border-cyan-400 bg-gradient-to-br from-cyan-900 to-purple-900 p-6 text-center sm:p-8">
+            <h2 className="mb-3 text-3xl font-bold text-cyan-300 sm:text-4xl">
+              GAME OVER
+            </h2>
+            <p className="mb-6 text-xl text-white sm:text-2xl">
+              Final Score: <span className="tabular-nums text-cyan-300">{score}</span>
+            </p>
+            <button
+              type="button"
+              onClick={startGame}
+              className="rounded-lg bg-cyan-500 px-8 py-3 text-lg font-bold text-white transition-colors hover:bg-cyan-600"
+            >
+              Play Again
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase === 'ready' && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/75 px-4">
+          <div className="w-full max-w-md rounded-lg border-2 border-cyan-400 bg-gradient-to-br from-cyan-900 to-purple-900 p-6 text-center sm:p-8">
+            <h2 className="mb-3 text-3xl font-bold text-cyan-300 sm:text-4xl">
+              CYBER SNAKE
+            </h2>
+            <p className="mb-6 text-base text-white sm:text-lg">
+              Use arrow keys / WASD or swipe to steer
+            </p>
+            <button
+              type="button"
+              onClick={startGame}
+              className="rounded-lg bg-cyan-500 px-8 py-3 text-lg font-bold text-white transition-colors hover:bg-cyan-600"
+            >
+              Start Game
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase === 'paused' && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/60 px-4">
+          <div className="w-full max-w-md rounded-lg border-2 border-cyan-400 bg-gradient-to-br from-cyan-900 to-purple-900 p-6 text-center sm:p-8">
+            <h2 className="mb-3 text-3xl font-bold text-cyan-300 sm:text-4xl">
+              PAUSED
+            </h2>
+            <p className="mb-6 text-base text-white sm:text-lg">
+              Swipe or use arrow keys when you resume
+            </p>
+            <button
+              type="button"
+              onClick={resumeGame}
+              className="rounded-lg bg-cyan-500 px-8 py-3 text-lg font-bold text-white transition-colors hover:bg-cyan-600"
+            >
+              Resume
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
-};
-
-export default CyberSnake;
+}
